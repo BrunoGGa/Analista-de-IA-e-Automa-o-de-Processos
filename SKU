@@ -1,0 +1,132 @@
+// ==========================================
+// GENERADOR GENÉRICO DE MAESTRO DE SKUs
+// ==========================================
+const MAESTRO_CONFIG = {
+  HOJA_PRECIOS: 'Precios_Proveedores',
+  HOJA_MAESTRO: 'Maestro_Productos',
+  // Patrones genéricos de variantes/categorías (1-7, Grade 1-7, Nível 1-7, etc.)
+  REGEX_VARIANTE_NUM: /\b(?:grade|grado|nivel|cat(?:egoria)?|tipo|var)?\s*[-_#]?\s*([1-7])\b/i,
+  // Variantes textuales genéricas opcionales (sin nombres de marcas/materiales de un proveedor)
+  TOKENS_VARIANTE: ['STANDARD', 'PRO', 'PLUS', 'BASE', 'UNICA', 'UNICO']
+};
+
+/**
+ * Agrega un ítem al menú "Proveedores" para correr el generador maestro cuando quieras.
+ */
+function onOpenMaestroMenu() {
+  SpreadsheetApp.getUi()
+    .createMenu('Maestro SKUs')
+    .addItem('Sincronizar Maestro desde Precios', 'generarMaestroSKUsDesdePrecios')
+    .addToUi();
+}
+
+/**
+ * Lee Precios_Proveedores, construye SKUs únicos (incluyendo categorías 1..7 si existen)
+ * y agrega a Maestro_Productos solo los registros que aún no existen.
+ */
+function generarMaestroSKUsDesdePrecios() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const hojaPrecios = ss.getSheetByName(MAESTRO_CONFIG.HOJA_PRECIOS);
+  const hojaMaestro = ss.getSheetByName(MAESTRO_CONFIG.HOJA_MAESTRO);
+
+  if (!hojaPrecios || !hojaMaestro) {
+    throw new Error('Verifica que existan las hojas Precios_Proveedores y Maestro_Productos.');
+  }
+
+  const datosPrecios = hojaPrecios.getDataRange().getValues();
+  if (datosPrecios.length <= 1) return;
+
+  const datosMaestro = hojaMaestro.getDataRange().getValues();
+  const existentes = new Set(
+    datosMaestro.slice(1)
+      .map(fila => normalizarClaveSKU(fila[0]))
+      .filter(Boolean)
+  );
+
+  const nuevasFilas = [];
+
+  for (let i = 1; i < datosPrecios.length; i++) {
+    const fila = datosPrecios[i];
+    const proveedor = String(fila[1] || '').trim();
+    const codigoProv = String(fila[2] || '').trim();
+    const skuActual = String(fila[3] || '').trim();
+    const descripcion = String(fila[5] || '').trim();
+    const moneda = String(fila[7] || '').trim();
+
+    if (!codigoProv && !skuActual && !descripcion) continue;
+
+    const skuUnico = construirSKUUnicoGenerico(skuActual, codigoProv, descripcion);
+    const clave = normalizarClaveSKU(skuUnico);
+
+    if (!clave || existentes.has(clave)) continue;
+
+    existentes.add(clave);
+    nuevasFilas.push([
+      skuUnico,
+      descripcion || skuUnico,
+      proveedor ? `Proveedor: ${proveedor}` : 'General',
+      moneda ? `Unidad (${moneda})` : 'Unidad',
+      `Generado desde Precios_Proveedores | Cód: ${codigoProv || 'N/A'}`
+    ]);
+  }
+
+  if (nuevasFilas.length > 0) {
+    hojaMaestro
+      .getRange(hojaMaestro.getLastRow() + 1, 1, nuevasFilas.length, nuevasFilas[0].length)
+      .setValues(nuevasFilas);
+  }
+
+  Logger.log('Maestro_Productos actualizado. Nuevos SKUs agregados: ' + nuevasFilas.length);
+}
+
+/**
+ * Construye un SKU único genérico:
+ * - Si ya trae una variante numérica (1..7) o sufijo distintivo, lo conserva limpio.
+ * - Si no, detecta categoría/variante 1..7 en la descripción y la anexa como -V{n}.
+ * - Si la descripción tiene otra variación no vacía, agrega un hash/sufijo corto para evitar colisiones.
+ */
+function construirSKUUnicoGenerico(skuActual, codigoProv, descripcion) {
+  const base = limpiarTokenSKU(skuActual || codigoProv || 'ITEM');
+  const matchNum = descripcion.match(MAESTRO_CONFIG.REGEX_VARIANTE_NUM);
+  const varianteNum = matchNum ? `V${matchNum[1]}` : '';
+
+  // Si el SKU ya contiene un número 1..7 al final o tras guion, lo respetamos normalizado
+  if (/[-_][1-7]$/.test(base) || /[-_]V[1-7]$/i.test(base)) {
+    return base.toUpperCase();
+  }
+
+  if (varianteNum) {
+    return `${base}-${varianteNum}`.toUpperCase();
+  }
+
+  // Fallback genérico para variantes textuales sin depender de un proveedor concreto
+  const descLimpia = descripcion.trim().toLowerCase();
+  if (descLimpia && !base.toLowerCase().includes(descLimpia.slice(0, 8))) {
+    const sufijo = sufijoCorto(descLimpia);
+    return `${base}-${sufijo}`.toUpperCase();
+  }
+
+  return base.toUpperCase();
+}
+
+function limpiarTokenSKU(texto) {
+  return String(texto || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+function normalizarClaveSKU(sku) {
+  return limpiarTokenSKU(sku).toLowerCase();
+}
+
+function sufijoCorto(texto) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, texto);
+  return bytes
+    .slice(0, 2)
+    .map(b => ('0' + ((b + 256) % 256).toString(16)).slice(-2))
+    .join('')
+    .toUpperCase();
+}

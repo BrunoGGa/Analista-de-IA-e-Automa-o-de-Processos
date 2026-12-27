@@ -1,0 +1,314 @@
+// ==========================================
+// CONFIGURACIÓN GENERAL
+// ==========================================
+const CONFIG = {
+  NOMBRE_CARPETA_ENTRADA: '01_Entrada',
+  NOMBRE_CARPETA_PROCESADOS: '02_Procesados',
+  NOMBRE_CARPETA_REVISION: '03_Revision_Manual',
+  HOJA_MAESTRO: 'Maestro_Productos',
+  HOJA_PRECIOS: 'Precios_Proveedores',
+  HOJA_PLANTILLAS: 'Plantillas_Proveedores',
+  HOJA_ALERTAS: 'Alertas_Revision',
+  PROVEEDOR_IA: 'GEMINI',
+  MODELO_GEMINI: 'gemini-3.5-flash-lite'
+};
+
+/**
+ * Crea un menú en Google Sheets para ejecutar sin abrir Apps Script.
+ */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Proveedores')
+    .addItem('Procesar PDFs', 'procesarPDFsEntrada')
+    .addToUi();
+}
+
+/**
+ * Función principal: revisa 01_Entrada, extrae datos con IA usando plantillas,
+ * sugiere plantillas nuevas (Activo=NO) y mueve cada PDF a 02_Procesados o 03_Revision_Manual.
+ */
+function procesarPDFsEntrada() {
+  const carpetaEntrada = obtenerCarpetaPorNombre(CONFIG.NOMBRE_CARPETA_ENTRADA);
+  const carpetaProcesados = obtenerCarpetaPorNombre(CONFIG.NOMBRE_CARPETA_PROCESADOS);
+  const carpetaRevision = obtenerCarpetaPorNombre(CONFIG.NOMBRE_CARPETA_REVISION);
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const plantillas = cargarPlantillas(ss);
+  const maestroSKUs = cargarMaestroSKUs(ss);
+
+  const archivos = carpetaEntrada.getFilesByType(MimeType.PDF);
+
+  while (archivos.hasNext()) {
+    const archivo = archivos.next();
+    const nombreArchivo = archivo.getName();
+
+    try {
+      const pdfBase64 = Utilities.base64Encode(archivo.getBlob().getBytes());
+      const resultado = llamarModeloIA(pdfBase64, plantillas, maestroSKUs);
+
+      // Log resumido (evita truncamiento)
+      Logger.log('[' + nombreArchivo + '] ' + resumirExtraccion(resultado));
+
+      if (!resultado || !resultado.items || resultado.items.length === 0) {
+        registrarAlerta(ss, nombreArchivo, 'No se pudieron extraer ítems del PDF');
+        archivo.moveTo(carpetaRevision);
+        continue;
+      }
+
+      if (resultado.formato_reconocido === false) {
+        guardarPlantillaSugerida(ss, resultado);
+        registrarAlerta(
+          ss,
+          nombreArchivo,
+          'Formato nuevo | Plantilla sugerida guardada (Activo=NO). ' + resumirExtraccion(resultado)
+        );
+        archivo.moveTo(carpetaRevision);
+        continue;
+      }
+
+      guardarPrecios(ss, resultado, nombreArchivo);
+      archivo.moveTo(carpetaProcesados);
+
+    } catch (error) {
+      registrarAlerta(ss, nombreArchivo, 'Error de procesamiento: ' + error.message);
+      archivo.moveTo(carpetaRevision);
+    }
+  }
+}
+
+/**
+ * ADAPTADOR DE IA (Modular).
+ */
+function llamarModeloIA(pdfBase64, plantillas, maestroSKUs) {
+  const prompt = construirPrompt(plantillas, maestroSKUs);
+
+  if (CONFIG.PROVEEDOR_IA === 'GEMINI') {
+    return llamarGemini(pdfBase64, prompt);
+  }
+  throw new Error('Proveedor de IA no configurado: ' + CONFIG.PROVEEDOR_IA);
+}
+
+/**
+ * Implementación para Gemini API (lee PDF directamente en base64).
+ */
+function llamarGemini(pdfBase64, prompt) {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) {
+    throw new Error('Falta GEMINI_API_KEY en Configuración del proyecto -> Propiedades del script');
+  }
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${CONFIG.MODELO_GEMINI}:generateContent?key=${apiKey}`;
+
+  const payload = {
+    contents: [{
+      parts: [
+        { text: prompt },
+        { inline_data: { mime_type: 'application/pdf', data: pdfBase64 } }
+      ]
+    }],
+    generationConfig: {
+      responseMimeType: 'application/json'
+    }
+  };
+
+  const respuesta = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+
+  if (respuesta.getResponseCode() !== 200) {
+    throw new Error('Error API Gemini: ' + respuesta.getContentText());
+  }
+
+  const data = JSON.parse(respuesta.getContentText());
+  const textoJSON = data.candidates[0].content.parts[0].text;
+  return JSON.parse(textoJSON);
+}
+
+/**
+ * Prompt estricto con contrato JSON fijo + propuesta de plantilla para proveedores nuevos.
+ */
+function construirPrompt(plantillas, maestroSKUs) {
+  return `
+Eres un extractor de cotizaciones de proveedores. Analiza el PDF adjunto y devuelve EXCLUSIVAMENTE un JSON válido con esta estructura:
+{
+  "formato_reconocido": true,
+  "proveedor": "Nombre del proveedor",
+  "fecha_cotizacion": "YYYY-MM-DD",
+  "plantilla_sugerida": {
+    "proveedor": "Nombre del proveedor detectado",
+    "palabras_clave_id": "palabras clave separadas por ;",
+    "instrucciones_extraccion": "reglas claras de cómo leer este PDF (idioma, moneda, variantes, columnas a ignorar)",
+    "columna_precio": "encabezado exacto de precio",
+    "moneda_default": "BRL | CLP | USD"
+  },
+  "items": [
+    {
+      "codigo_proveedor": "string o vacío",
+      "sku": "SKU exacto del maestro si coincide, o vacío",
+      "estado_sku": "Confirmado | Pendiente | Nuevo",
+      "descripcion_pdf": "descripción tal como aparece en el PDF",
+      "precio_unitario": 0,
+      "moneda": "CLP"
+    }
+  ]
+}
+
+Plantillas de proveedores conocidos (si el proveedor del PDF coincide por RUT, nombre parcial o palabras clave con alguna plantilla activa, marca formato_reconocido=true y aplica sus instrucciones; marca formato_reconocido=false ÚNICAMENTE si el proveedor no existe en la lista y completa plantilla_sugerida):
+${JSON.stringify(plantillas)}
+
+Catálogo Maestro de SKUs para mapear productos:
+${JSON.stringify(maestroSKUs)}
+`;
+}
+
+// ==========================================
+// FUNCIONES DE APOYO (SHEETS Y DRIVE)
+// ==========================================
+function cargarPlantillas(ss) {
+  const hoja = ss.getSheetByName(CONFIG.HOJA_PLANTILLAS);
+  const datos = hoja.getDataRange().getValues();
+  if (datos.length <= 1) return [];
+  return datos.slice(1)
+    .filter(fila => String(fila[5]).toUpperCase() === 'SI')
+    .map(fila => ({
+      proveedor: fila[0],
+      palabras_clave: fila[1],
+      instrucciones: fila[2],
+      columna_precio: fila[3],
+      moneda_default: fila[4]
+    }));
+}
+
+function cargarMaestroSKUs(ss) {
+  const hoja = ss.getSheetByName(CONFIG.HOJA_MAESTRO);
+  const datos = hoja.getDataRange().getValues();
+  if (datos.length <= 1) return [];
+  return datos.slice(1).map(fila => ({
+    sku: fila[0],
+    nombre_estandar: fila[1],
+    categoria: fila[2],
+    unidad: fila[3]
+  }));
+}
+
+function guardarPlantillaSugerida(ss, resultado) {
+  const sugerida = resultado.plantilla_sugerida;
+  if (!sugerida || !sugerida.proveedor) return;
+
+  const hoja = ss.getSheetByName(CONFIG.HOJA_PLANTILLAS);
+  const datos = hoja.getDataRange().getValues();
+  const nombreNuevo = String(sugerida.proveedor).trim().toLowerCase();
+
+  const yaExiste = datos.slice(1).some(fila =>
+    String(fila[0]).trim().toLowerCase() === nombreNuevo
+  );
+  if (yaExiste) return;
+
+  hoja.appendRow([
+    sugerida.proveedor,
+    sugerida.palabras_clave_id || '',
+    sugerida.instrucciones_extraccion || '',
+    sugerida.columna_precio || '',
+    sugerida.moneda_default || '',
+    'NO'
+  ]);
+}
+
+function guardarPrecios(ss, resultado, nombreArchivo) {
+  const hoja = ss.getSheetByName(CONFIG.HOJA_PRECIOS);
+  const fecha = resultado.fecha_cotizacion || Utilities.formatDate(new Date(), 'GMT-3', 'yyyy-MM-dd');
+
+  const filas = resultado.items.map(item => [
+    fecha,
+    resultado.proveedor || '',
+    item.codigo_proveedor || '',
+    item.sku || '',
+    item.estado_sku || 'Pendiente',
+    item.descripcion_pdf || '',
+    Number(item.precio_unitario) || 0,
+    item.moneda || 'CLP',
+    nombreArchivo
+  ]);
+
+  if (filas.length > 0) {
+    hoja.getRange(hoja.getLastRow() + 1, 1, filas.length, filas[0].length).setValues(filas);
+    sincronizarMaestroProductos(ss, resultado);
+  }
+}
+
+function normalizarSKU(sku, codigoProveedor, descripcionPdf) {
+  let base = String(sku || codigoProveedor || 'SIN-COD').trim();
+  base = base
+    .replace(/--+/g, '-')
+    .replace(/\s*-\s*/g, '-')
+    .replace(/\s+/g, ' ');
+  return base;
+}
+
+function sincronizarMaestroProductos(ss, resultado) {
+  const hoja = ss.getSheetByName(CONFIG.HOJA_MAESTRO);
+  if (!hoja || !Array.isArray(resultado.items)) return;
+
+  const datos = hoja.getDataRange().getValues();
+  const skusExistentes = new Set(
+    datos.slice(1).map(fila => String(fila[0]).trim().toLowerCase()).filter(Boolean)
+  );
+
+  const categoriaBase = resultado.proveedor
+    ? `Proveedor: ${resultado.proveedor}`
+    : 'Por clasificar';
+
+  const nuevasFilas = [];
+
+  resultado.items.forEach(item => {
+    const estado = String(item.estado_sku || '').trim().toLowerCase();
+    const skuLimpio = normalizarSKU(item.sku, item.codigo_proveedor, item.descripcion_pdf);
+    const clave = skuLimpio.toLowerCase();
+
+    const esNuevo = estado === 'nuevo' || !skusExistentes.has(clave);
+    if (!esNuevo || !skuLimpio || skusExistentes.has(clave)) return;
+
+    skusExistentes.add(clave);
+    nuevasFilas.push([
+      skuLimpio,
+      item.descripcion_pdf || skuLimpio,
+      categoriaBase,
+      item.moneda ? `Unidad (${item.moneda})` : 'Unidad',
+      `Auto-agregado desde PDF | Cód. prov: ${item.codigo_proveedor || ''}`
+    ]);
+  });
+
+  if (nuevasFilas.length > 0) {
+    hoja.getRange(hoja.getLastRow() + 1, 1, nuevasFilas.length, nuevasFilas[0].length)
+      .setValues(nuevasFilas);
+  }
+}
+
+function resumirExtraccion(resultado) {
+  if (!resultado) return 'Respuesta vacía de IA';
+  const proveedor = resultado.proveedor || 'Sin proveedor';
+  const fecha = resultado.fecha_cotizacion || 'Sin fecha';
+  const items = Array.isArray(resultado.items) ? resultado.items : [];
+  const muestra = items.slice(0, 3).map(it =>
+    `${it.codigo_proveedor || 's/cod'}: "${it.descripcion_pdf || ''}" (${it.precio_unitario ?? 's/p'} ${it.moneda || ''})`
+  ).join(' ; ');
+
+  return `Prov="${proveedor}" | Fecha=${fecha} | Items=${items.length}` + (muestra ? ` | Muestra: ${muestra}` : '');
+}
+
+function registrarAlerta(ss, nombreArchivo, motivo) {
+  const hoja = ss.getSheetByName(CONFIG.HOJA_ALERTAS);
+  const fecha = Utilities.formatDate(new Date(), 'GMT-3', 'yyyy-MM-dd');
+  hoja.appendRow([fecha, nombreArchivo, motivo, 'Pendiente', '']);
+}
+
+function obtenerCarpetaPorNombre(nombre) {
+  const carpetas = DriveApp.getFoldersByName(nombre);
+  if (!carpetas.hasNext()) {
+    throw new Error('No se encontró la carpeta: ' + nombre);
+  }
+  return carpetas.next();
+}
